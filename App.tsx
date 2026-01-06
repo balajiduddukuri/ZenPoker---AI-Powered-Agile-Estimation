@@ -1,10 +1,11 @@
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { RoomState, Player, Role, FIBONACCI_DECK, SyncMessage, Story } from './types';
 import { syncService } from './services/sync';
 import { PokerCard } from './components/PokerCard';
 import { AgileCoachPanel } from './components/AgileCoachPanel';
 import { PhysicalDeckSpecs } from './components/PhysicalDeckSpecs';
+import { HelpModal } from './components/HelpModal';
 
 const App: React.FC = () => {
   const [userId] = useState(() => `u-${Math.random().toString(36).substr(2, 9)}`);
@@ -12,6 +13,7 @@ const App: React.FC = () => {
   const [userRole, setUserRole] = useState<Role>('developer');
   const [hasJoined, setHasJoined] = useState(false);
   const [view, setView] = useState<'poker' | 'specs'>('poker');
+  const [isHelpOpen, setIsHelpOpen] = useState(false);
 
   const [state, setState] = useState<RoomState>({
     roomId: 'default-room',
@@ -27,42 +29,82 @@ const App: React.FC = () => {
     history: []
   });
 
-  // Sync Logic
+  // Ref to hold the latest state for the sync listener to avoid stale closures
+  const stateRef = useRef(state);
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+
+  // Persistent Subscription Logic
   useEffect(() => {
     const cleanup = syncService.subscribe((msg: SyncMessage) => {
+      // Ignore messages from self
       if (msg.senderId === userId) return;
+
+      console.log('Received message:', msg.type, msg.payload);
 
       switch (msg.type) {
         case 'STATE_UPDATE':
           setState(msg.payload);
           break;
         case 'REQUEST_STATE':
-          syncService.broadcastState(state, userId);
+          // If we have other players or have joined, share our current state
+          if (stateRef.current.players.length > 0) {
+            syncService.broadcastState(stateRef.current, userId);
+          }
           break;
         case 'JOIN':
           setState(prev => {
             const exists = prev.players.find(p => p.id === msg.payload.id);
             if (exists) return prev;
             const newState = { ...prev, players: [...prev.players, msg.payload] };
+            // Broadcast the updated state to everyone, including the joiner
             syncService.broadcastState(newState, userId);
             return newState;
           });
           break;
+        case 'VOTE':
+          setState(prev => {
+            const newState = {
+              ...prev,
+              players: prev.players.map(p => p.id === msg.payload.userId ? { ...p, vote: msg.payload.vote } : p)
+            };
+            return newState;
+          });
+          break;
+        case 'REVEAL':
+          setState(prev => ({ ...prev, status: 'revealed' }));
+          break;
+        case 'RESET':
+          setState(prev => ({
+            ...prev,
+            status: 'voting',
+            players: prev.players.map(p => ({ ...p, vote: null }))
+          }));
+          break;
+        case 'UPDATE_STORY':
+          setState(msg.payload);
+          break;
       }
     });
 
-    // Request current state from other tabs
+    // Request current state from other tabs immediately on mount
     syncService.publish({ type: 'REQUEST_STATE', payload: null, senderId: userId });
 
     return cleanup;
-  }, [userId, state]);
+  }, [userId]); // Only depend on userId
 
   const handleJoin = (e: React.FormEvent) => {
     e.preventDefault();
     if (!userName) return;
     const newPlayer: Player = { id: userId, name: userName, role: userRole, vote: null, connected: true };
-    setState(prev => ({ ...prev, players: [...prev.players, newPlayer] }));
-    syncService.publish({ type: 'JOIN', payload: newPlayer, senderId: userId });
+    
+    setState(prev => {
+      const newState = { ...prev, players: [...prev.players, newPlayer] };
+      // Notify others that we've joined
+      syncService.publish({ type: 'JOIN', payload: newPlayer, senderId: userId });
+      return newState;
+    });
     setHasJoined(true);
   };
 
@@ -72,7 +114,8 @@ const App: React.FC = () => {
         ...prev,
         players: prev.players.map(p => p.id === userId ? { ...p, vote: voteValue } : p)
       };
-      syncService.broadcastState(newState, userId);
+      // Broadcast specific vote action
+      syncService.publish({ type: 'VOTE', payload: { userId, vote: voteValue }, senderId: userId });
       return newState;
     });
   };
@@ -80,7 +123,7 @@ const App: React.FC = () => {
   const revealVotes = () => {
     setState(prev => {
       const newState: RoomState = { ...prev, status: 'revealed' };
-      syncService.broadcastState(newState, userId);
+      syncService.publish({ type: 'REVEAL', payload: null, senderId: userId });
       return newState;
     });
   };
@@ -92,7 +135,7 @@ const App: React.FC = () => {
         status: 'voting',
         players: prev.players.map(p => ({ ...p, vote: null }))
       };
-      syncService.broadcastState(newState, userId);
+      syncService.publish({ type: 'RESET', payload: null, senderId: userId });
       return newState;
     });
   };
@@ -116,7 +159,7 @@ const App: React.FC = () => {
         },
         history: [...historyEntry, ...prev.history]
       };
-      syncService.broadcastState(newState, userId);
+      syncService.publish({ type: 'UPDATE_STORY', payload: newState, senderId: userId });
       return newState;
     });
   };
@@ -177,9 +220,12 @@ const App: React.FC = () => {
               Enter Session
             </button>
           </form>
-          <p className="text-xs text-center text-slate-400 mt-8 leading-relaxed">
-            By joining, you'll enter the real-time simulation.<br/>Open this app in multiple tabs to see it in action!
-          </p>
+          <div className="mt-8 p-4 bg-indigo-50 rounded-2xl text-center">
+            <p className="text-xs text-indigo-700 font-semibold mb-1">PRO TIP</p>
+            <p className="text-[11px] text-indigo-600 leading-relaxed">
+              Open this URL in a <b>new tab</b> or another window to simulate multiple team members.
+            </p>
+          </div>
         </div>
       </div>
     );
@@ -187,6 +233,8 @@ const App: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
+      <HelpModal isOpen={isHelpOpen} onClose={() => setIsHelpOpen(false)} />
+      
       {/* Header */}
       <header className="no-print bg-white border-b border-slate-200 sticky top-0 z-50">
         <div className="max-w-7xl mx-auto px-6 h-20 flex items-center justify-between">
@@ -207,13 +255,25 @@ const App: React.FC = () => {
               </button>
             </nav>
           </div>
-          <div className="flex items-center gap-4">
-            <div className="hidden sm:block text-right">
-              <p className="text-sm font-bold text-slate-900">{userName}</p>
-              <p className="text-[10px] uppercase font-bold text-slate-400 tracking-widest">{userRole}</p>
-            </div>
-            <div className="w-10 h-10 rounded-full bg-indigo-100 border-2 border-indigo-600 flex items-center justify-center text-indigo-700 font-bold uppercase">
-              {userName[0]}
+          <div className="flex items-center gap-6">
+            <button 
+              onClick={() => setIsHelpOpen(true)}
+              className="flex items-center gap-2 text-slate-400 hover:text-indigo-600 transition-colors group"
+              title="How to use"
+            >
+              <span className="text-[10px] uppercase font-bold tracking-widest hidden lg:block opacity-0 group-hover:opacity-100 transition-opacity">Guide</span>
+              <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+              </svg>
+            </button>
+            <div className="flex items-center gap-4 border-l border-slate-100 pl-6">
+              <div className="hidden sm:block text-right">
+                <p className="text-sm font-bold text-slate-900">{userName}</p>
+                <p className="text-[10px] uppercase font-bold text-slate-400 tracking-widest">{userRole}</p>
+              </div>
+              <div className="w-10 h-10 rounded-full bg-indigo-100 border-2 border-indigo-600 flex items-center justify-center text-indigo-700 font-bold uppercase">
+                {userName[0]}
+              </div>
             </div>
           </div>
         </div>
@@ -336,8 +396,8 @@ const App: React.FC = () => {
                 <h3 className="text-lg font-bold text-slate-900 mb-6">Session Stats</h3>
                 <div className="grid grid-cols-2 gap-4">
                   <div className="p-4 bg-slate-50 rounded-2xl">
-                    <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1">Total Votes</p>
-                    <p className="text-2xl font-accent text-slate-900">{state.players.filter(p => p.vote).length} / {state.players.length}</p>
+                    <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1">Total Players</p>
+                    <p className="text-2xl font-accent text-slate-900">{state.players.length}</p>
                   </div>
                   <div className="p-4 bg-slate-50 rounded-2xl">
                     <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1">Status</p>
@@ -381,7 +441,7 @@ const App: React.FC = () => {
       {/* Footer / Info */}
       <footer className="no-print bg-white border-t border-slate-200 py-10 mt-20">
         <div className="max-w-7xl mx-auto px-6 text-center">
-          <p className="text-sm text-slate-400 font-medium mb-4">ZENPOKER v1.0 • Agile Collaboration Engine</p>
+          <p className="text-sm text-slate-400 font-medium mb-4">ZENPOKER v1.1 • Agile Collaboration Engine</p>
           <div className="flex justify-center gap-8">
              <a href="#" className="text-xs font-bold text-indigo-600 hover:text-indigo-800 uppercase tracking-widest">Feedback</a>
              <a href="#" className="text-xs font-bold text-indigo-600 hover:text-indigo-800 uppercase tracking-widest">Documentation</a>

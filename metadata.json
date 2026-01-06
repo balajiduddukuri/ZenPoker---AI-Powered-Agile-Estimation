@@ -1,0 +1,5 @@
+{
+  "name": "ZenPoker - AI-Powered Agile Estimation",
+  "description": "A high-fidelity Planning Poker application featuring real-time multi-tab synchronization, an AI Agile Coach powered by Gemini, and custom physical deck design specifications.",
+  "requestFramePermissions": []
+}
